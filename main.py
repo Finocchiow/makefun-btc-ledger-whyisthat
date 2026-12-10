@@ -32,7 +32,7 @@ TAKE_PROFIT = 0.035        # bank a 3.5% move against BTC
 TIME_STOP = 64             # steps (16 hours) maximum holding period
 COOLDOWN = 24              # steps to sit out after any exit
 MAX_TRIPS = 3              # round trips; fee drag caps ambition
-MIN_PCT = 20
+MIN_PCT = 21  # buffer above the 20% ledger minimum (rounding/fees)
 MAX_PCT = 40
 
 
@@ -107,6 +107,7 @@ class Bot:
         self.cooldown_until = -1
         self.trips = 0
         self.traded = False       # at least one buy actually filled
+        self.fallback_quick = False  # eligibility trade: exit at once
 
     def _advance_step(self, t):
         # Derive the step from the close timestamp (15-minute spacing)
@@ -160,6 +161,7 @@ class Bot:
             self.peak_price = None
             self.entry_step = None
             self.trips += 1
+            self.fallback_quick = False
             self.cooldown_until = self.step + COOLDOWN
 
     def _exit_reason(self, asset, close):
@@ -170,6 +172,8 @@ class Bot:
             self.peak_price = max(self.peak_price, close)
         draw = close / self.peak_price - 1.0 if self.peak_price else 0.0
         held = self.step - (self.entry_step or self.step)
+        if self.fallback_quick and held >= 1:
+            return "eligibility trade done"
         state = self.assets[asset]
         if self.step >= FLATTEN_STEP:
             return "flatten"
@@ -241,6 +245,10 @@ class Bot:
             self.position = asset
             self.pending = "buy"
             self.pending_step = self.step
+            # If even the best asset is falling, this trade exists
+            # only for eligibility: get out on the next step and pay
+            # the round-trip fee instead of risking the stop.
+            self.fallback_quick = state.momentum() < 0
             return {"action": "buy", "pct": MIN_PCT}
         strength = state.signal()
         if strength is None:
