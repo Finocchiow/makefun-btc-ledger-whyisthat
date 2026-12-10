@@ -22,10 +22,10 @@ WARMUP = 24                # steps before the first possible entry
 FLATTEN_STEP = 282         # no new entries after this; exit everything
 EMA_FAST = 8               # 2 hours
 EMA_SLOW = 32              # 8 hours
-ENTRY_SPREAD = 0.0055      # fast EMA must beat slow EMA by 0.40%
-ENTRY_MOMENTUM = 0.0090    # and price must be up 0.60% over 16 steps
+ENTRY_SPREAD = 0.0055      # fast EMA must beat slow EMA by 0.55%
+ENTRY_MOMENTUM = 0.0090    # and price must be up 0.90% over 16 steps
 MOMENTUM_LAG = 16
-VOL_CAP = 0.010            # skip entries when 15m return stdev > 1.2%
+VOL_CAP = 0.010            # skip entries when 15m return stdev > 1.0%
 HARD_STOP = -0.018         # exit if the position is down 1.8%
 TRAIL_STOP = -0.014        # exit if price falls 1.4% from its post-entry peak
 TAKE_PROFIT = 0.035        # bank a 3.5% move against BTC
@@ -97,33 +97,69 @@ class Bot:
         self.assets = {name: Asset() for name in ASSETS}
         self.step = -1            # index of the current 15-minute step
         self.step_t = None        # close timestamp of the current step
+        self.first_t = None       # close timestamp of step 0
         self.position = None      # asset name while long (or pending)
         self.pending = None       # "buy" or "sell" awaiting next-step fill
+        self.pending_step = None  # step the pending order was decided
         self.entry_price = None   # fill open of the current position
         self.peak_price = None    # highest close since entry
         self.entry_step = None
         self.cooldown_until = -1
         self.trips = 0
-        self.traded = False       # at least one buy order sent
+        self.traded = False       # at least one buy actually filled
 
     def _advance_step(self, t):
-        if t != self.step_t:
+        # Derive the step from the close timestamp (15-minute spacing)
+        # so steps where every asset is missing still count.
+        if isinstance(t, (int, float)) and t > 0:
+            if self.first_t is None:
+                self.first_t = t
+            self.step = int(round((t - self.first_t) / 900000.0))
+            self.step_t = t
+        elif t != self.step_t:
             self.step_t = t
             self.step += 1
 
-    def _resolve_pending(self, asset, open_price):
-        """A pending order for this asset fills at this candle's open."""
-        if self.pending == "buy" and self.position == asset:
-            self.entry_price = open_price
-            self.peak_price = open_price
-            self.entry_step = self.step
-            self.pending = None
-        elif self.pending == "sell" and self.position == asset:
+    def _expire_pending(self):
+        """An order whose asset has no candle at the next step never
+        fills. Once the window moves past that step, drop it: a dead
+        buy leaves the bot flat (and still owing an eligibility
+        trade), a dead sell leaves the position open to exit again."""
+        if self.pending is None or self.pending_step is None:
+            return
+        if self.step <= self.pending_step + 1:
+            return
+        if self.pending == "buy":
             self.position = None
-            self.pending = None
             self.entry_price = None
             self.peak_price = None
             self.entry_step = None
+        self.pending = None
+        self.pending_step = None
+
+    def _resolve_pending(self, asset, open_price):
+        """A pending order for this asset fills at this candle's open,
+        but only when this candle is the very next step."""
+        if self.pending is None or self.position != asset:
+            return
+        if self.step != self.pending_step + 1:
+            self._expire_pending()
+            return
+        if self.pending == "buy":
+            self.entry_price = open_price
+            self.peak_price = open_price
+            self.entry_step = self.step
+            self.traded = True
+            self.pending = None
+            self.pending_step = None
+        elif self.pending == "sell":
+            self.position = None
+            self.pending = None
+            self.pending_step = None
+            self.entry_price = None
+            self.peak_price = None
+            self.entry_step = None
+            self.trips += 1
             self.cooldown_until = self.step + COOLDOWN
 
     def _exit_reason(self, asset, close):
@@ -160,6 +196,7 @@ class Bot:
         if asset not in self.assets:
             return {"action": "hold"}
         self._advance_step(line.get("t"))
+        self._expire_pending()
         try:
             open_price = float(line["open"])
             close = float(line["close"])
@@ -179,7 +216,7 @@ class Bot:
                 return {"action": "hold"}
             if self._exit_reason(asset, close) is not None:
                 self.pending = "sell"
-                self.trips += 1
+                self.pending_step = self.step
                 # Selling 100% of holdings always closes the whole
                 # position under the ledger's sell rule.
                 return {"action": "sell", "pct": 100}
@@ -203,7 +240,7 @@ class Bot:
                 return {"action": "hold"}
             self.position = asset
             self.pending = "buy"
-            self.traded = True
+            self.pending_step = self.step
             return {"action": "buy", "pct": MIN_PCT}
         strength = state.signal()
         if strength is None:
@@ -216,7 +253,7 @@ class Bot:
                 return {"action": "hold"}  # a clearly stronger trend exists
         self.position = asset
         self.pending = "buy"
-        self.traded = True
+        self.pending_step = self.step
         return {"action": "buy", "pct": self._entry_size(strength)}
 
 
